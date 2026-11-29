@@ -2,6 +2,7 @@
 # What is new since the last run on the places this port follows:
 #   seedds/nxnative main (the base of branch v4) and its pull requests, and every branch of cheemu21's kid-with-sword-remake.
 # Run from anywhere inside the repo: bash scripts/oot_iphone/check_updates.sh   (ALL=1 lists the last 10 of each again)
+# A cheemu21 branch that merged upstream main lists only its own commits (MAXL=20 at most a branch; MAXL=0 all), not the upstream ones again
 # The last state seen is kept in the repo's git dir (oot_watch); upstream main lands in the branch upstream-main-up,
 # cheemu21's branches under refs/oot_watch/cheemu21/<branch>.
 cd "$(dirname "$0")" && cd "$(git rev-parse --show-toplevel)" || exit 1   # works from any folder
@@ -14,6 +15,23 @@ changes_note() {   # old new: what taking these commits means for this build
   local tools; tools=$(git diff --stat "$1" "$2" -- dm/gfx/tools dm/third_party dm/gfx/nvn/dmsh_chain.h | tail -1)
   [ -n "$tools" ] && echo "  shader tools changed ($tools): taking this means a full shader recompile"
   git diff --quiet "$1" "$2" -- dm/games/0400486024DEC000 || echo "  the Ocarina of Time profile changed: git diff $1 $2 -- dm/games/0400486024DEC000"
+}
+
+UP=refs/oot_watch/upstream-main-up   # upstream main as fetched above: a branch that merged it lists only its own commits
+MAXL=${MAXL:-20}                     # at most this many commits a branch (MAXL=0: all)
+own_log() {   # range...: commits not already in upstream main, at most MAXL, and how many upstream commits came along
+  local n up
+  n=$(git rev-list --count "$@" --not $UP 2>/dev/null); up=$(( $(git rev-list --count "$@" 2>/dev/null) - n ))
+  if [ "$MAXL" -gt 0 ] 2>/dev/null; then git log --format="    $LOG" --date=short -n "$MAXL" "$@" --not $UP | cut -c1-200
+  else git log --format="    $LOG" --date=short "$@" --not $UP | cut -c1-200; fi
+  [ "$MAXL" -gt 0 ] 2>/dev/null && [ "$n" -gt "$MAXL" ] && echo "    ... and $(( n - MAXL )) more of its own (MAXL=0 lists all)"
+  [ "$n" = 0 ] && echo "    (no commits of its own)"
+  [ "$up" -gt 0 ] && echo "    + $up upstream main commits merged in (not listed: see upstream-main above)"
+}
+own_note() {   # old new: changes_note for the branch's own commits only (not the upstream main it merged)
+  local tools; tools=$(git log --format= --stat "$1..$2" --not $UP -- dm/gfx/tools dm/third_party dm/gfx/nvn/dmsh_chain.h | grep -c '|')
+  [ "$tools" -gt 0 ] && echo "    its own commits change the shader tools ($tools file changes): taking them means a full shader recompile"
+  git log --format=%h "$1..$2" --not $UP -- dm/games/0400486024DEC000 | grep -q . && echo "    its own commits change the Ocarina of Time profile: git log $1..$2 --not upstream-main-up -- dm/games/0400486024DEC000"
 }
 
 branch_news() {   # name, url, remote branch, local branch
@@ -50,15 +68,15 @@ repo_news() {   # name, url: every branch of the repository, new branches and ne
     any=1
     if ! $FETCH "$url" "+$ref:refs/oot_watch/$name/$b" >/dev/null 2>&1; then echo "  $b: (could not fetch)"; continue; fi
     if [ -z "$old" ]; then
-      echo "  new branch: $b"
-      git log --format="    $LOG" --date=short -5 "$sha" | cut -c1-200
+      echo "  new branch: $b (its latest own commits)"
+      MAXL=5 own_log "$sha"
     elif [ -n "$ALL" ] || ! git cat-file -e "$old" 2>/dev/null; then
-      echo "  $b:"
-      git log --format="    $LOG" --date=short -10 "$sha" | cut -c1-200
+      echo "  $b: (its latest own commits)"
+      MAXL=10 own_log "$sha"
     else
       echo "  $b: new commits"
-      git log --format="    $LOG" --date=short "$old..$sha" | cut -c1-200
-      changes_note "$old" "$sha" | sed 's/^/  /'
+      own_log "$old..$sha"
+      own_note "$old" "$sha"
     fi
   done <<< "$heads"
   while read -r old ref; do   # branches that are gone
