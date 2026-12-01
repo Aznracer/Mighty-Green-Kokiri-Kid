@@ -2429,6 +2429,9 @@ static void power_line(uint64_t frame) {
               frame, (ar - par) / nf, (ap - pap) / nf, tp / nf, (ae - pae) / nf, tw / nf, ae != pae ? tw * 1e3 / (double)(ae - pae) : 0.0,
               (w[0] - pw[0]) / nf, (w[1] - pw[1]) / nf, (w[2] - pw[2]) / nf, (w[3] - pw[3]) / nf, (w[4] - pw[4]) / nf, (w[5] - pw[5]) / nf, (w[6] - pw[6]) / nf);
           pae = ae; par = ar; pap = ap; memcpy(pw, w, sizeof pw); }
+        { void mtl_tex_lookup_stats(uint64_t *, uint64_t *); static uint64_t pts, ptc; uint64_t ts, tc; mtl_tex_lookup_stats(&ts, &tc);   // nvn_mtl.m tex_by_id_ref
+          if (ts != pts) LOG("[nvn] texture ID lookups up to frame %llu, per frame: %.0f past the fast test, %.0f of them scanned their pages", frame, (ts - pts) / nf, (tc - ptc) / nf);
+          pts = ts; ptc = tc; }
         void mtl_gsb_stats(uint64_t *, uint64_t *); static uint64_t pgn, pgb; uint64_t gn, gb; mtl_gsb_stats(&gn, &gb);   // GPU textures' writes stored into their storage (nvn_mtl.m gsb_store)
         if (gn != pgn) LOG("[nvn] GPU texture storage up to frame %llu: %llu regions, %.1f MB written into their storage on the GPU (%.2f regions, %.2f MB per frame)",
             frame, (unsigned long long)(gn - pgn), (gb - pgb) / 1048576.0, (gn - pgn) / nf, (gb - pgb) / 1048576.0 / nf);
