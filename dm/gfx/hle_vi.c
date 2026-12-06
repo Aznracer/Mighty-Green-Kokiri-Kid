@@ -114,6 +114,11 @@ HLE_FORCE("_ZN2nn2vi32GetDefaultDisplayPanelIdentifierEPNS0_15PanelIdentifierE",
 // Switch 2 BufferMaxResolution tiers. Handheld and an unknown docked display report 1080p; a known docked display gets the largest tier it holds.
 __attribute__((weak)) int front_display_pixels(int *w, int *h) { (void)w; (void)h; return 0; }   // front_mac.m, front_ios.m; graphics unit tests have none
 static const int k_buf_max_res[4][2] = {{1280, 720}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
+static int vi_layer_env(int *w, int *h) {
+    const char *e = getenv("DM_VI_LAYER"); int x = 0, y = 0;
+    if (!e || sscanf(e, "%dx%d", &x, &y) != 2 || x < 320 || y < 240 || x > 3840 || y > 2160) return 0;
+    *w = x; *h = y; return 1;
+}
 static uint32_t buf_max_res(int *w, int *h) {
     *w = *h = 0;
     if (dm_opmode() != 1 || !front_display_pixels(w, h)) return 1;
@@ -130,8 +135,10 @@ HLE_FORCE("_ZN2nn2vi12ListDisplaysEPNS0_11DisplayInfoEi", "list the Default disp
     int w, h;
     uint32_t r = dm_sdk_ounce() ? buf_max_res(&w, &h) : 1;
     uint8_t *p = out; memset(p, 0, 0x60); strcpy((char *)p, "Default");
-    p[0x40] = 1; uint64_t lim[3] = {1, (uint64_t)k_buf_max_res[r][0], (uint64_t)k_buf_max_res[r][1]}; memcpy(p + 0x48, lim, sizeof lim);
-    static atomic_int once; if (!atomic_exchange(&once, 1)) LOG("vi::ListDisplays: \"Default\", largest layer %dx%d", k_buf_max_res[r][0], k_buf_max_res[r][1]);
+    int ow, oh; int ov = vi_layer_env(&ow, &oh);
+    if (ov) mtl_present_layer((uint32_t)ow, (uint32_t)oh);   // the picture's shape for the present (nvn_mtl.m present_shape): DM_VI_LAYER's, not 16:9
+    p[0x40] = 1; uint64_t lim[3] = {1, (uint64_t)(ov ? ow : k_buf_max_res[r][0]), (uint64_t)(ov ? oh : k_buf_max_res[r][1])}; memcpy(p + 0x48, lim, sizeof lim);
+    static atomic_int once; if (!atomic_exchange(&once, 1)) LOG("vi::ListDisplays: \"Default\", largest layer %dx%d%s", (int)lim[1], (int)lim[2], ov ? " (DM_VI_LAYER)" : "");
     return 1;
 }
 HLE_FORCE("_ZN2nn2vi12DestroyLayerEPNS0_5LayerE", "destroy layer; host static object", void, h_vi_DestroyLayer, void *layer) { (void)layer; }
@@ -158,6 +165,7 @@ HLE_FORCE("_ZN2nn2vi31QueryDisplayBufferMaxResolutionEPNS0_19BufferMaxResolution
           Result, h_vi_BufMaxRes, uint32_t *out, const void *disp) {
     (void)disp; int w, h; uint32_t r = buf_max_res(&w, &h);
     static atomic_int once; if (!atomic_exchange(&once, 1)) LOG("vi::QueryDisplayBufferMaxResolution: %dx%d (%s, display %dx%d)", k_buf_max_res[r][0], k_buf_max_res[r][1], dm_opmode() == 1 ? "docked" : "handheld", w, h);
+    { int ow, oh; if (vi_layer_env(&ow, &oh)) r = 3; }
     if (out) *out = r; return RES_OK;
 }
 // The extended swap interval asks for a presentation rate between whole vsync intervals (VRR); without VRR the swap interval NVN sets stays in effect
