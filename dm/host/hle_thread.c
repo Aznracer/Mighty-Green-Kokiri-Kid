@@ -77,6 +77,7 @@ typedef struct thr {
     int last_svc; uint64_t last_lr;
     int closed, refs;           // Reclaim only after handle close, thread exit and the last reference: synchronization waits and a pause in progress (thr_put)
     uint64_t nsvc;             // SVC count (for the state dump)
+    uint64_t yr_t0, yr_n, nyrsleep;          // Yield rate on the efficiency cores (DM_YIELD_SLOWCORE): the current 1 ms window's start and yields, and the sleeps it took
     uint64_t nyield, nyield_seen, nbackoff, nbackoff_seen;   // Yields (SleepThread 0/-1/-2) and those the back-off turned into short sleeps, with both counts at the last power report (dm_yield_top)
     uint64_t nclkyield, nclkyield_seen;       // Yields of clock waits (thr_yield), and their count at the last power report
     uint64_t nspin, nspin_seen, spin_site; const char *spin_mod;   // Spin wait passes (dm_spin_wait; those that yield count in nyield too) and where the last one was
@@ -925,6 +926,64 @@ static void sleep_precise(uint64_t dl);
 #define SP_NEAR_NS 20000   // sleep_precise returns without a nanosleep this near its deadline (its loop's 20 µs)
 // One back-off sleep of bo ns, counted for the power line
 static void backoff_sleep(thr_t *me, uint64_t bo) { me->nbackoff++; me->sleeping = 1; struct timespec ts = {0, (long)bo}; nanosleep(&ts, 0); me->sleeping = 0; }
+// DM_YIELD_SLOWCORE (off by default): Ocarina of Time on the iPhone Duo after an area load: iOS moved the whole process onto the efficiency cores (0-9 % of its CPU time on the
+// performance cores for 1-4 minutes, the queue replay thread at 1.4-1.8 GHz) and its main thread and ModuleSystem workers yielded 13-19 million times per 300 frames (0.8-1.5 million
+// before), CPU 230-300 % against 110 %, 40-120 frames of 300 late. Their yields mostly move on or come between other SVCs, so neither the back-off nor the storm sleep sees them,
+// and the main thread (it acquires the window texture) never takes a storm sleep. On four efficiency cores those spinning threads take the core from the threads doing the frame's work.
+// While the process's share on the performance cores (task_ptime over its CPU time, averaged over about 2 s, sampled every 0.5 s by whichever thread yields) is under 15 % (until it is
+// over 30 %), a thread's yields past g_yr_n within 1 ms each sleep g_yr_ns instead: the spinning gives the cores up, the yield rate falls to about 1 / g_yr_ns. On the performance
+// cores nothing changes. DM_YIELD_SLOWCORE=1: 64 yields a ms, 20 µs sleeps, the main thread too; =<yields a ms>:<sleep µs>; DM_YIELD_SLOWCORE_MAIN=0 leaves the acquiring thread spinning
+static int g_yr_on = -1, g_yr_main = 1; static uint64_t g_yr_n = 64, g_yr_ns = 20000;
+static _Atomic int g_slowcore;   // the process is on the efficiency cores now (slowcore_poll)
+static _Atomic uint64_t g_sc_at, g_sc_sleeps, g_sc_since;
+static uint64_t g_sc_c, g_sc_p; static double g_sc_fast = -1, g_sc_cores = -1;
+static int yr_on(void) {
+    if (g_yr_on >= 0) return g_yr_on;
+    const char *e = getenv("DM_YIELD_SLOWCORE"), *m = getenv("DM_YIELD_SLOWCORE_MAIN");
+    int on = 0;
+    if (e && *e && strcmp(e, "0")) {
+        on = 1;
+        if (strchr(e, ':') && atoll(e) > 0 && atoll(strchr(e, ':') + 1) > 0) { g_yr_n = (uint64_t)atoll(e); g_yr_ns = (uint64_t)atoll(strchr(e, ':') + 1) * 1000; }
+        if (m && *m) g_yr_main = atoi(m) != 0;
+        LOG("DM_YIELD_SLOWCORE: while the process runs on the efficiency cores (under 15 %% of its CPU time on the performance cores), a thread's yields past %llu within 1 ms each sleep %llu µs%s",
+            (unsigned long long)g_yr_n, (unsigned long long)(g_yr_ns / 1000), g_yr_main ? ", the main (acquiring) thread too" : "; the acquiring thread keeps spinning");
+    }
+    g_yr_on = on;
+    return on;
+}
+// Every 0.5 s, from whichever thread yields first: the process's share on the performance cores, averaged as the GPU keep-warm does (nvn_mtl.m), with its hysteresis
+static void slowcore_poll(uint64_t now) {
+    uint64_t at = atomic_load_explicit(&g_sc_at, memory_order_relaxed);
+    if (at && now - at < 500000000ull) return;
+    if (!atomic_compare_exchange_strong(&g_sc_at, &at, now)) return;   // one thread samples
+    task_power_info_v2_data_t pw; mach_msg_type_number_t pn = TASK_POWER_INFO_V2_COUNT; static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
+    if (task_info(mach_task_self(), TASK_POWER_INFO_V2, (task_info_t)&pw, &pn) != KERN_SUCCESS) return;
+    uint64_t c = (pw.cpu_energy.total_user + pw.cpu_energy.total_system) * tb.numer / tb.denom, pc = pw.task_ptime * tb.numer / tb.denom;
+    if (at && c > g_sc_c) {
+        double x = (double)(c - g_sc_c) / (double)(now - at), fs = pc >= g_sc_p ? (double)(pc - g_sc_p) / (double)(c - g_sc_c) : 0;
+        g_sc_cores = g_sc_cores < 0 ? x : g_sc_cores * 0.75 + x * 0.25; g_sc_fast = g_sc_fast < 0 ? fs : g_sc_fast * 0.75 + fs * 0.25;
+        int on = atomic_load_explicit(&g_slowcore, memory_order_relaxed), want = on ? g_sc_fast < 0.30 : g_sc_fast < 0.15;
+        if (want != on) {
+            atomic_store_explicit(&g_slowcore, want, memory_order_relaxed);
+            uint64_t sl = atomic_exchange(&g_sc_sleeps, 0), since = atomic_exchange(&g_sc_since, now);
+            if (want) LOG("[thread] slow cores: on (%.0f %% of the CPU time on the performance cores, %.1f cores): spinning yields past %llu a ms sleep", g_sc_fast * 100, g_sc_cores, (unsigned long long)g_yr_n);
+            else LOG("[thread] slow cores: off after %.1f s (%.0f %% on the performance cores, %.1f cores); %llu yield sleeps in it", since ? (now - since) / 1e9 : 0.0, g_sc_fast * 100, g_sc_cores, (unsigned long long)sl);
+        }
+    }
+    g_sc_c = c; g_sc_p = pc;
+}
+// One yield on the efficiency cores: 1 when it slept in place of the yield
+static int yr_yield(thr_t *me, uint64_t y0) {
+    if (!yr_on()) return 0;
+    slowcore_poll(y0);
+    if (!atomic_load_explicit(&g_slowcore, memory_order_relaxed)) { me->yr_n = 0; return 0; }
+    if (!g_yr_main && atomic_load_explicit(&g_ys_acq, memory_order_relaxed) == me) return 0;
+    if (y0 - me->yr_t0 >= 1000000) { me->yr_t0 = y0; me->yr_n = 0; }
+    if (++me->yr_n <= g_yr_n) return 0;
+    me->nyrsleep++; atomic_fetch_add_explicit(&g_sc_sleeps, 1, memory_order_relaxed);
+    backoff_sleep(me, g_yr_ns);
+    return 1;
+}
 // DM_YIELD_SWITCH=1 (off by default): a guest yield's host yield is thread_switch with no option instead of sched_yield. Darwin's sched_yield (swtch_pri) drops the thread's
 // priority to the lowest while it is off the core; a thread that yields tens of thousands of times a frame spends much of the frame at that priority, which may leave it and the frame's
 // workgroup on the efficiency cores (Ocarina of Time on the iPhone Duo after the second area load of a route: main thread and ModuleSystem workers at about 34,000 yields a frame, 3-8 %
@@ -1024,7 +1083,8 @@ static void thr_yield(thr_t *me, const uint64_t *regs) {
     int clock = g_yield_clock && same && !moved && dm_clock_reads != me->yrun_clk;   // a wait whose pass read the clock
     me->nyield++; if (!same || moved) me->yrun_t0 = y0; me->yrun_svc = me->nsvc; me->yrun_sig2 = me->yrun_sig; me->yrun_sig = sig; me->yrun_clk = dm_clock_reads;
     uint64_t st = ystorm_note(me, y0);   // 0 unless DM_YIELD_STORM sleeps
-    if (clock) { me->nclkyield++; clock_wait(me, sig, y0, g_yield_clock == 2 && !dm_detclock_enabled()); }
+    if (yr_yield(me, y0)) { if (moved) me->nmoved++; }   // on the efficiency cores past the rate: slept in place of the yield
+    else if (clock) { me->nclkyield++; clock_wait(me, sig, y0, g_yield_clock == 2 && !dm_detclock_enabled()); }
     else if (!moved) { uint64_t bo = yield_backoff_ns(y0 - me->yrun_t0, 0); if (bo) backoff_sleep(me, bo); else if (st) ystorm_sleep(me, st); else host_yield(); }   // yield_for, or a storm's sleep
     else { me->nmoved++; if (st) ystorm_sleep(me, st); }
     me->poll_ret = me->ys_ret = now_ns();
