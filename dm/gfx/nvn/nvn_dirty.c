@@ -36,11 +36,11 @@ enum { BLK_SHIFT = 10, BLK = 1 << BLK_SHIFT, NBLK = 256, MAX_RANGE = BLK * NBLK 
 // retired slot for the next pool only once none holds it (pin). base and end are read before the pin, to pass over slots that cannot hold the address, so they are atomic
 typedef struct { _Atomic uintptr_t base, end; uintptr_t mem; _Atomic uint8_t *state; _Atomic uint64_t *gen; _Atomic(_Atomic uint8_t *) sparse; size_t cap; _Atomic int live, pins; _Atomic uint64_t born, rgen, lgen; _Atomic(_Atomic uint64_t *) cgen; _Atomic uint32_t *pend; _Atomic uint8_t *streak, *hotf; _Atomic uint32_t *veto; } range_t;   // pend: per page, write-pending since frame pend - 1 (0: not); streak, hotf: hot pages (below)   // pend: per page, write-pending since frame pend - 1 (0: not)   // sparse: per page, protected for a placement sparse tile (nvn_dirty_protect_sparse)
 static inline uintptr_t rb(range_t *r) { return atomic_load_explicit(&r->base, memory_order_relaxed); }
-// Chunk generations (nvn_dirty_span_cgen): one count per CG_SHIFT pages (64 pages, 1 MB with 16 KB pages), moved by every stamp in that chunk. A packaged texture's view kept
+// Chunk generations (nvn_dirty_span_cgen): one count per 2^CG_SHIFT pages (16 pages, 256 KB with 16 KB pages; 1 MB in v55 left a median 232 scans a frame), moved by every stamp in that chunk. A packaged texture's view kept
 // the range's generation (rgen), which every stamp anywhere in its pool moved: in Ocarina of Time's busy areas 100-600 lookups a frame then scanned the texture's pages
 // (tex_by_id_ref) because another texture in the same pool was written. Its own chunks' counts move only for writes near it. The array keeps its chunk count at [-1] and
 // is never freed (a range that grows takes a new one), so a reader needs no pin: an old array reads old counts, and the slot's life generation (lgen) has moved anyway
-#define CG_SHIFT 6
+#define CG_SHIFT 4
 static _Atomic uint64_t *cg_new(size_t np) {
     size_t nc = (np >> CG_SHIFT) + 1;
     _Atomic uint64_t *a = calloc(nc + 1, sizeof *a);
