@@ -604,14 +604,21 @@ uint64_t nvn_dirty_stamp_gen(void) { return atomic_load(&g_wgen); }
 uint64_t nvn_dirty_span_gen(const void *span) { return span ? atomic_load(&((range_t *)span)->lgen) + atomic_load(&g_touches) : 0; }   // life: registrations, retirements, touches
 // The sum of the chunk counts over [addr, addr + len) in the range span names: any stamp on one of those chunks raises it (counts only grow within one life of the slot, which
 // nvn_dirty_span_gen tells apart). 0 for no span or a span not holding the memory now
+// DM_NVN_TEX_CHUNKS=0: the range-wide stamp count instead (v54: every stamp anywhere in the pool sends the texture through its page scan). The same count answers when the
+// chunks cannot be read (the span not holding the memory, no table, past the table), where 0 kept a view with nothing to notice its writes. Read at first use: env.txt is set after load
+static int g_cg_on = -1;
+static uint64_t cg_whole(range_t *r) { return (1ull << 63) | atomic_load(&r->rgen); }
 uint64_t nvn_dirty_span_cgen(const void *span, const void *addr, size_t len) {
     if (!span || !len) return 0;
-    range_t *r = (range_t *)span; uintptr_t a = (uintptr_t)addr, b0 = rb(r), e0 = atomic_load_explicit(&r->end, memory_order_relaxed);
-    if (a < b0 || a + len > e0) return 0;
+    range_t *r = (range_t *)span;
+    if (__builtin_expect(g_cg_on < 0, 0)) { const char *c = getenv("DM_NVN_TEX_CHUNKS"); g_cg_on = !(c && *c && atoi(c) == 0); LOG("[nvn-dirty] texture views keyed on %s (DM_NVN_TEX_CHUNKS)", g_cg_on ? "their own 256 KB chunks' stamps" : "every stamp in their pool"); }
+    if (!g_cg_on) return cg_whole(r);
+    uintptr_t a = (uintptr_t)addr, b0 = rb(r), e0 = atomic_load_explicit(&r->end, memory_order_relaxed);
+    if (a < b0 || a + len > e0) return cg_whole(r);
     _Atomic uint64_t *cg = atomic_load_explicit(&r->cgen, memory_order_acquire);
-    if (!cg) return 0;
+    if (!cg) return cg_whole(r);
     uintptr_t c0 = ((a - b0) >> g_shift) >> CG_SHIFT, c1 = ((a + len - 1 - b0) >> g_shift) >> CG_SHIFT, nc = atomic_load_explicit(&cg[-1], memory_order_relaxed);
-    if (c1 >= nc) return 0;
+    if (c1 >= nc) return cg_whole(r);
     uint64_t s = 1;   // never 0 for a held span
     for (uintptr_t c = c0; c <= c1; c++) s += atomic_load_explicit(&cg[c], memory_order_acquire);
     return s;
