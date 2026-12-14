@@ -34,8 +34,20 @@ enum { BLK_SHIFT = 10, BLK = 1 << BLK_SHIFT, NBLK = 256, MAX_RANGE = BLK * NBLK 
 // without a fault. A stamp older than born therefore counts as written (nvn_dirty_since_cached, nvn_dirty_since_except).
 // pins: the lock-free readers (the fault hook, the host pre-write hook, the dirty checks, describe) pin a slot before they read its fields past base and end, and add_range rewrites a
 // retired slot for the next pool only once none holds it (pin). base and end are read before the pin, to pass over slots that cannot hold the address, so they are atomic
-typedef struct { _Atomic uintptr_t base, end; uintptr_t mem; _Atomic uint8_t *state; _Atomic uint64_t *gen; _Atomic(_Atomic uint8_t *) sparse; size_t cap; _Atomic int live, pins; _Atomic uint64_t born, rgen; _Atomic uint32_t *pend; _Atomic uint8_t *streak, *hotf; _Atomic uint32_t *veto; } range_t;   // pend: per page, write-pending since frame pend - 1 (0: not); streak, hotf: hot pages (below)   // pend: per page, write-pending since frame pend - 1 (0: not)   // sparse: per page, protected for a placement sparse tile (nvn_dirty_protect_sparse)
+typedef struct { _Atomic uintptr_t base, end; uintptr_t mem; _Atomic uint8_t *state; _Atomic uint64_t *gen; _Atomic(_Atomic uint8_t *) sparse; size_t cap; _Atomic int live, pins; _Atomic uint64_t born, rgen, lgen; _Atomic(_Atomic uint64_t *) cgen; _Atomic uint32_t *pend; _Atomic uint8_t *streak, *hotf; _Atomic uint32_t *veto; } range_t;   // pend: per page, write-pending since frame pend - 1 (0: not); streak, hotf: hot pages (below)   // pend: per page, write-pending since frame pend - 1 (0: not)   // sparse: per page, protected for a placement sparse tile (nvn_dirty_protect_sparse)
 static inline uintptr_t rb(range_t *r) { return atomic_load_explicit(&r->base, memory_order_relaxed); }
+// Chunk generations (nvn_dirty_span_cgen): one count per CG_SHIFT pages (64 pages, 1 MB with 16 KB pages), moved by every stamp in that chunk. A packaged texture's view kept
+// the range's generation (rgen), which every stamp anywhere in its pool moved: in Ocarina of Time's busy areas 100-600 lookups a frame then scanned the texture's pages
+// (tex_by_id_ref) because another texture in the same pool was written. Its own chunks' counts move only for writes near it. The array keeps its chunk count at [-1] and
+// is never freed (a range that grows takes a new one), so a reader needs no pin: an old array reads old counts, and the slot's life generation (lgen) has moved anyway
+#define CG_SHIFT 6
+static _Atomic uint64_t *cg_new(size_t np) {
+    size_t nc = (np >> CG_SHIFT) + 1;
+    _Atomic uint64_t *a = calloc(nc + 1, sizeof *a);
+    if (!a) die("dirty-page chunk table allocation failed (%zu chunks)", nc);
+    atomic_store_explicit(&a[0], nc, memory_order_relaxed);
+    return a + 1;
+}
 static inline uintptr_t re(range_t *r) { return atomic_load_explicit(&r->end, memory_order_relaxed); }
 static _Atomic(range_t *) g_blk[NBLK];
 static inline range_t *rg(int i) { return &atomic_load_explicit(&g_blk[i >> BLK_SHIFT], memory_order_acquire)[i & (BLK - 1)]; }
@@ -237,6 +249,7 @@ void nvn_dirty_frame(void) {
 }
 static void stamp_page(range_t *r, uintptr_t p) {
     atomic_store(&r->gen[p], atomic_fetch_add(&g_now, 1) + 1);
+    { _Atomic uint64_t *cg = atomic_load_explicit(&r->cgen, memory_order_relaxed); if (cg && (p >> CG_SHIFT) < atomic_load_explicit(&cg[-1], memory_order_relaxed)) atomic_fetch_add(&cg[p >> CG_SHIFT], 1); }
     // Publish completion after the generation: a checker may have cached "clean" using the incremented clock before the generation store. Both fault and host-write paths
     // must invalidate that cached clock, as the page stays writable until the next upload protects it again.
     atomic_fetch_add(&g_now, 1); atomic_fetch_add(&g_wgen, 1); atomic_fetch_add(&r->rgen, 1);   // rgen: this range's own stamps (nvn_dirty_span_gen)
@@ -389,6 +402,10 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
     while (atomic_load(&r->pins)) sched_yield();   // a reader that found the retired pool live still uses its fields (pin); one in the fault hook may wait out a BUSY page (BUSY_WAIT_MS at most)
     uintptr_t base = (uintptr_t)mem & ~(g_pg - 1), end = ((uintptr_t)mem + size + g_pg - 1) & ~(g_pg - 1);
     size_t np = (end - base) >> g_shift;
+    atomic_fetch_add(&r->lgen, 1);   // a view kept by this slot's chunk counts looks again (nvn_dirty_span_gen)
+    { _Atomic uint64_t *cg = atomic_load(&r->cgen);
+      if (!cg || atomic_load(&cg[-1]) < (np >> CG_SHIFT) + 1) atomic_store(&r->cgen, cg_new(np));   // the old one stays allocated: a reader may hold it
+      else memset((void *)cg, 0, atomic_load(&cg[-1]) * sizeof *cg); }
     _Atomic uint8_t *state = r->state;
     _Atomic uint64_t *gen = r->gen;
     if (r->cap < np) {
@@ -405,7 +422,7 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
         _Atomic uint8_t *sp = atomic_load(&r->sparse); if (sp) memset((void *)sp, 0, np);
     }
     atomic_store_explicit(&r->base, base, memory_order_relaxed); atomic_store_explicit(&r->end, end, memory_order_relaxed); r->mem = (uintptr_t)mem; r->state = state; r->gen = gen;
-    atomic_store_explicit(&r->born, atomic_fetch_add(&g_now, 1) + 1, memory_order_relaxed); atomic_fetch_add(&g_now, 1); atomic_fetch_add(&g_wgen, 1); atomic_fetch_add(&r->rgen, 1);   // published by the release store of live below; stamps taken from now on are past it
+    atomic_store_explicit(&r->born, atomic_fetch_add(&g_now, 1) + 1, memory_order_relaxed); atomic_fetch_add(&g_now, 1); atomic_fetch_add(&g_wgen, 1); atomic_fetch_add(&r->rgen, 1); atomic_fetch_add(&r->lgen, 1);   // published by the release store of live below; stamps taken from now on are past it
     if (slot == n) atomic_store(&g_nr, n + 1);
     atomic_store_explicit(&r->live, 1, memory_order_release);
     atomic_fetch_add(&g_range_epoch, 1);
@@ -417,7 +434,7 @@ void nvn_dirty_remove_range(const void *mem) {
     range_t *r = NULL; int n = atomic_load(&g_nr);
     for (int i = 0; i < n && !r; i++) if (live_at(i) && rg(i)->mem == (uintptr_t)mem) r = rg(i);   // Match by the pool's exact start: an adjacent pool sharing a page may have the same rounded base
     if (r) {
-        atomic_fetch_add(&g_range_epoch, 1); atomic_fetch_add(&r->rgen, 1);   // a view kept by this slot's generation is looked at again (nvn_dirty_span_gen)
+        atomic_fetch_add(&g_range_epoch, 1); atomic_fetch_add(&r->rgen, 1); atomic_fetch_add(&r->lgen, 1);   // a view kept by this slot's generation is looked at again (nvn_dirty_span_gen)
         prep_write((void *)rb(r), re(r) - rb(r));
         atomic_store(&r->live, 0);   // seq_cst: against pin (the reuse in add_range reads the pin count)
         atomic_fetch_sub(&g_live, 1);
@@ -584,7 +601,21 @@ uint64_t nvn_dirty_stamp_gen(void) { return atomic_load(&g_wgen); }
 // The same for one tracked range, by the handle nvn_dirty_span gave: its own stamps, one more each time its slot is registered or retired, and every touch. A reader whose pages
 // all lie in that range and were all protected when it looked sees every write to them move it, and no write to another pool. Range slots live for the process, so an old handle
 // reads a count that has moved. 0 for no handle
-uint64_t nvn_dirty_span_gen(const void *span) { return span ? atomic_load(&((range_t *)span)->rgen) + atomic_load(&g_touches) : 0; }
+uint64_t nvn_dirty_span_gen(const void *span) { return span ? atomic_load(&((range_t *)span)->lgen) + atomic_load(&g_touches) : 0; }   // life: registrations, retirements, touches
+// The sum of the chunk counts over [addr, addr + len) in the range span names: any stamp on one of those chunks raises it (counts only grow within one life of the slot, which
+// nvn_dirty_span_gen tells apart). 0 for no span or a span not holding the memory now
+uint64_t nvn_dirty_span_cgen(const void *span, const void *addr, size_t len) {
+    if (!span || !len) return 0;
+    range_t *r = (range_t *)span; uintptr_t a = (uintptr_t)addr, b0 = rb(r), e0 = atomic_load_explicit(&r->end, memory_order_relaxed);
+    if (a < b0 || a + len > e0) return 0;
+    _Atomic uint64_t *cg = atomic_load_explicit(&r->cgen, memory_order_acquire);
+    if (!cg) return 0;
+    uintptr_t c0 = ((a - b0) >> g_shift) >> CG_SHIFT, c1 = ((a + len - 1 - b0) >> g_shift) >> CG_SHIFT, nc = atomic_load_explicit(&cg[-1], memory_order_relaxed);
+    if (c1 >= nc) return 0;
+    uint64_t s = 1;   // never 0 for a held span
+    for (uintptr_t c = c0; c <= c1; c++) s += atomic_load_explicit(&cg[c], memory_order_acquire);
+    return s;
+}
 // Whether a page of [addr, addr + len) is write-pending or hot now (generation GEN_HOT: written with no fault): its readers must look at each use. 1 when untracked
 int nvn_dirty_span_hot(const void *span, const void *addr, size_t len) {
     if (!len) return 0;

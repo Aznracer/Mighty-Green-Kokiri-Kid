@@ -8556,7 +8556,7 @@ void mtl_prog_snapshot(prog_t *copy,const prog_t *source) {
 
 // ---------- Descriptor pool: texture ID / sampler ID → object ----------
 // At registration the whole texture object is snapshotted (NVN semantics: the descriptor has been written into the pool); view: the MTLTexture for that ID (a view or the base texture, held via CFBridgingRetain) and the serial-table / guest-write generations at the time it was obtained
-typedef struct { tex_t t; int ok; view_t v; int has_v; void *view; uint64_t view_id, view_rid, view_ser, view_dirty, view_stamp, view_wgen, view_rgen; const void *view_span; int view_pkg; uint32_t view_pf; uint8_t view_tt, view_hot;   // view_pkg: CPU-written (packaged); only those depend on guest writes (view_dirty); view_pf / view_tt: immutable pixelFormat / textureType of view
+typedef struct { tex_t t; int ok; view_t v; int has_v; void *view; uint64_t view_id, view_rid, view_ser, view_dirty, view_stamp, view_wgen, view_rgen, view_cg; const void *view_span; int view_pkg; uint32_t view_pf; uint8_t view_tt, view_hot;   // view_pkg: CPU-written (packaged); only those depend on guest writes (view_dirty); view_pf / view_tt: immutable pixelFormat / textureType of view
                  void *palt[4], *palt_of[4]; uint64_t palt_rid[4];   // palt[k]: the view a texture pool table of layered type k (pool_lk) holds for the ID (pool_fit), apart from alt so slot binds and tables do not take turns
                  void *alt, *alt_of; uint64_t alt_rid; uint8_t alt_type;   // alt: compatible view used when the shader's declared type differs from view (tex_fit), alt_of = the view it was built from
                  void *im, *im_of; uint64_t im_rid;                       // im: the view an image slot reads in the shader's pixel class (img_fit), im_of = the view it was built from
@@ -9081,13 +9081,17 @@ static id<MTLTexture> treg_tex(const treg_t *r) { return r->gone ? tex_made(&r->
 // of Time always holds some (its OS lock page), so every lookup of a packaged texture took tex_by_id_ref and its page scan. A view with no page of its own write-pending or hot
 // (view_hot 0) had every page protected when it looked, so any write to them stamps a page: with its pages in one range (view_span) it keeps that range's generation (view_rgen,
 // nvn_dirty_span_gen), else the global stamp generation (view_wgen). Taken before the look (the caller's rg, wg): a stamp in between makes the next lookup look again.
-// From cheemu21's kid-with-sword-remake L10.3-L10.5 (iPhone 18 Pro: instructions per draw 41,500-47,000 -> 32,000-34,000, then 44,068 -> 39,150)
-static void treg_view_seen(treg_t *rp, uint64_t dg, uint64_t wg, uint64_t rg) {
-    rp->view_dirty = dg; rp->view_wgen = wg; rp->view_rgen = rg;
+// From cheemu21's kid-with-sword-remake L10.3-L10.5 (iPhone 18 Pro: instructions per draw 41,500-47,000 -> 32,000-34,000, then 44,068 -> 39,150).
+// v55: the range's generation is its life alone (view_rgen: registrations, retirements, touches) and the stamps are counted per 1 MB chunk of the texture's own memory
+// (view_cg, nvn_dirty_span_cgen): a write elsewhere in the same pool no longer sends the texture through tex_by_id_ref's page scan (Ocarina of Time v53/v54 on the
+// iPhone Duo: 100-600 scans a frame in busy areas, most of them finding the texture clean)
+static void treg_view_seen(treg_t *rp, uint64_t dg, uint64_t wg, uint64_t rg, uint64_t cg) {
+    rp->view_dirty = dg; rp->view_wgen = wg; rp->view_rgen = rg; rp->view_cg = cg;
     rp->view_hot = rp->view_pkg && (!rp->view_span || nvn_dirty_span_hot(rp->view_span, rp->t.mem, rp->t.L.size));
 }
 static inline __attribute__((always_inline)) int treg_view_clean(const treg_t *r) {
-    return !r->view_pkg || (!r->view_hot && (r->view_span ? r->view_rgen == nvn_dirty_span_gen(r->view_span) : r->view_wgen == nvn_dirty_stamp_gen())) || r->view_dirty == nvn_dirty_now();
+    return !r->view_pkg || (!r->view_hot && (r->view_span ? r->view_rgen == nvn_dirty_span_gen(r->view_span) && r->view_cg == nvn_dirty_span_cgen(r->view_span, r->t.mem, r->t.L.size)
+                                                           : r->view_wgen == nvn_dirty_stamp_gen())) || r->view_dirty == nvn_dirty_now();
 }
 static void treg_pkg_stamp(treg_t *rp, id<MTLTexture> base) {
     rp->view_span = NULL; if (!rp->view_pkg) return;
@@ -9128,11 +9132,11 @@ static void *tex_by_id_ref(int tid) {
     if (tid < 0 || tid >= g_ntreg || !g_treg[tid].ok) { RED_ONCE(10, "texture ID %d not registered", tid); return NULL; }
     treg_t *rp = &g_treg[tid];
     if (!g_pool_walk) rp->used = g_tu_now;   // a binding: a use (tu_pass)
-    const void *sp0 = rp->view_span; uint64_t rg0 = nvn_dirty_span_gen(sp0);   // the view's range generation, taken first like the others
+    const void *sp0 = rp->view_span; uint64_t rg0 = nvn_dirty_span_gen(sp0), cg0 = nvn_dirty_span_cgen(sp0, rp->t.mem, rp->t.L.size);   // the view's range life and chunk stamps, taken first like the others
     uint64_t sg = treg_ep(), wg = nvn_dirty_stamp_gen(), dg = nvn_dirty_now();   // Take the generations first and then look up: if a change happens in between, the next time must take the slow path
-    if (rp->view && rp->view_ser == sg && (!rp->view_pkg || (!rp->view_hot && (sp0 ? rp->view_rgen == rg0 : rp->view_wgen == wg)) || rp->view_dirty == dg)) return rp->view;
+    if (rp->view && rp->view_ser == sg && (!rp->view_pkg || (!rp->view_hot && (sp0 ? rp->view_rgen == rg0 && rp->view_cg == cg0 : rp->view_wgen == wg)) || rp->view_dirty == dg)) return rp->view;
     // A packaged texture whose pages nobody wrote since its upload stamp is what tex_mtl_ would find clean (the same test): keep the view without the serial table lookup
-    if (rp->view && rp->view_ser == sg && rp->view_span && (g_stat_tex_scan++, 1) && !nvn_dirty_since_span(rp->view_span, rp->t.mem, rp->t.L.size, rp->view_stamp)) { rp->view_dirty = dg; rp->view_wgen = wg; rp->view_rgen = rg0; rp->view_hot = 0; return rp->view; }   // clean since the stamp: no page hot (a hot page counts as written)
+    if (rp->view && rp->view_ser == sg && rp->view_span && (g_stat_tex_scan++, 1) && !nvn_dirty_since_span(rp->view_span, rp->t.mem, rp->t.L.size, rp->view_stamp)) { rp->view_dirty = dg; rp->view_wgen = wg; rp->view_rgen = rg0; rp->view_cg = cg0; rp->view_hot = 0; return rp->view; }   // clean since the stamp: no page hot (a hot page counts as written)
     id<MTLTexture> v = (__bridge id<MTLTexture>)rp->view;
     // Guest writes (nvn_dirty_now) matter only to textures taken from their storage (tex_from_storage: packaged, CPU-written, sparse pools, CPU-visible SPARSE compressed):
     // a texture that becomes CPU-written later bumps g_ser_gen once (mtl_tex_cpu_written), which sends its ID through here again.
@@ -9144,7 +9148,7 @@ static void *tex_by_id_ref(int tid) {
         // base is nil when the ID has no texture now (a gone texture not made again, a texture that could not be made): a cached base texture has no parent either, so nil == nil
         // used to keep the cached texture and mark it valid again, and the fast paths (tex_fast_rid) gave the pool tables its resource ID after the host had released it and dropped
         // its residency: GPU page faults in the shaders that sample it (docs/reference/rendering.md, "A texture ID with no texture kept its cached view")
-        if (base && (base == v || v.parentTexture == base)) { rp->view_ser = sg; treg_pkg_stamp(rp, base); treg_view_seen(rp, dg, wg, rp->view_span == sp0 ? rg0 : 0); return rp->view; }
+        if (base && (base == v || v.parentTexture == base)) { rp->view_ser = sg; treg_pkg_stamp(rp, base); treg_view_seen(rp, dg, wg, rp->view_span == sp0 ? rg0 : 0, rp->view_span == sp0 ? cg0 : 0); return rp->view; }
         defer_obj_unref(v); CFRelease(rp->view); rp->view = NULL; rp->view_rid = 0; rp->view_pf = 0; rp->view_tt = 0; v = nil;
     } else base = treg_tex(rp);
     treg_t r = *rp;
@@ -9219,7 +9223,7 @@ static void *tex_by_id_ref(int tid) {
         }
         g_treg_transient[g_ntreg_transient++] = tid; rp->transient_sub = g_sub_serial;
     }
-    rp->view = (void *)CFBridgingRetain(v); rp->view_rid = v.gpuResourceID._impl; rp->view_tt = (uint8_t)v.textureType; rp->view_pf = (uint32_t)v.pixelFormat; rp->view_ser = sg; treg_pkg_stamp(rp, base); treg_view_seen(rp, dg, wg, rp->view_span == sp0 ? rg0 : 0);
+    rp->view = (void *)CFBridgingRetain(v); rp->view_rid = v.gpuResourceID._impl; rp->view_tt = (uint8_t)v.textureType; rp->view_pf = (uint32_t)v.pixelFormat; rp->view_ser = sg; treg_pkg_stamp(rp, base); treg_view_seen(rp, dg, wg, rp->view_span == sp0 ? rg0 : 0, rp->view_span == sp0 ? cg0 : 0);
     if (rp->stand) { treg_drop_stand(rp); g_stand_done++; }   // the tables take the ID again (own_note), or are patched in place (pool_seen_scan)
     return rp->view;
 }

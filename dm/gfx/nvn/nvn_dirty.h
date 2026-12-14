@@ -21,7 +21,8 @@ uint64_t nvn_dirty_now(void);                                      // Current ge
 uint64_t nvn_dirty_clock(void);                                    // The generation without nvn_dirty_now's tick while a page is write-pending
 int nvn_dirty_hot(void);                                           // Any page write-pending now (its writes do not fault, so they do not move the clock)
 uint64_t nvn_dirty_stamp_gen(void);                                // Moves when a page is stamped (a fault, a host write), a range is made or a touch, once a frame while a page is write-pending; never at a look
-uint64_t nvn_dirty_span_gen(const void *span);                    // As nvn_dirty_stamp_gen for one range (nvn_dirty_span's handle): its own stamps, its slot's registrations and retirements, touches
+uint64_t nvn_dirty_span_gen(const void *span);                    // One range's life (nvn_dirty_span's handle): its slot's registrations and retirements, and touches
+uint64_t nvn_dirty_span_cgen(const void *span, const void *addr, size_t len);   // The stamps on the 1 MB chunks of the range under [addr, addr + len); 0 for no span or not held
 int nvn_dirty_span_hot(const void *span, const void *addr, size_t len);   // A page of the span is write-pending or hot now (written with no fault): looked at each use. 1 when untracked
 int nvn_dirty_since(const void *addr, size_t len, uint64_t stamp); // Covered pages were written after the stamp -> 1
 const void *nvn_dirty_span(const void *addr, size_t len);          // The tracked range holding the span (a handle to keep; NULL = untracked)
