@@ -111,11 +111,20 @@ static double guest_file_dirty(char *vec, size_t pg) {
     memset(vec, 0, np);
     for (int i = 0; i < 3; i++) {
         size_t lo = (size_t)(r[i].a - g_as) / pg, hi = ((size_t)(r[i].a - g_as) + r[i].n + pg - 1) / pg; if (hi > np) hi = np;
-        if (hi > lo && mincore(g_as + lo * pg, (hi - lo) * pg, vec + lo)) return -1;
+        // 16 MB at a time: mincore holds the process's memory map locked, and one call over all of it kept every mprotect and Metal allocation waiting
+        for (size_t step = ((size_t)16 << 20) / pg; lo < hi; lo += step) {
+            if (mincore(g_as + lo * pg, (hi - lo < step ? hi - lo : step) * pg, vec + lo)) return -1;
+            sched_yield();
+        }
     }
     for (size_t i = 0; i < np; i++) all += (vec[i] & MINCORE_MODIFIED) != 0;
     return (double)all * pg;
 }
+// The bytes guest_file_dirty asks about: the most the dirty pages can still take on disk, without a count
+static double guest_file_opened(void) { return (double)((size_t)(g_heap - g_as) + g_heap_seen + g_stack_cap + (size_t)atomic_load(&g_alias_hw)); }
+// Whether that most fits the disk with 2 GB over the minimum, so no count is needed. The count took 0.7-2.6 s of every 10 s on the iPhone Duo in Ocarina of Time (858 GB free), and frames
+// dropped about 1.7 times as often while it ran. From Senooy's 47793452f (host/memory), with the opened bytes alone as the bound
+static int guest_file_roomy(double avail, double opened) { return avail >= 0 && avail - opened >= (double)g_gf_min_free + 2147483648.0; }
 // DM_GUEST_FILE_SCAN=1 (a diagnostic): every 30 s, the dirty pages by region and how many of them read all 0 (read with pread from the files, so a PROT_NONE page needs no access): a zero page
 // written by the game or the host takes a block for nothing
 static void guest_file_scan(const char *vec, size_t pg) {
@@ -161,20 +170,23 @@ static double guest_file_free_important(void) {
 // Every 10th second one line, [RED] with under a gigabyte to the minimum: what the disk cost so far and the footprint's parts
 static void *guest_file_thread(void *arg) {
     (void)arg; const double G = 1073741824.0; size_t pg = (size_t)getpagesize(); char *vec = malloc(g_reserve / pg + 1);
-    const char *sc = getenv("DM_GUEST_FILE_SCAN"); int scan = sc && atoi(sc) > 0, purge_told = 0;
+    const char *sc = getenv("DM_GUEST_FILE_SCAN"); int scan = sc && atoi(sc) > 0, purge_told = 0, counted = 0;
+    const char *mc = getenv("DM_GUEST_FILE_MINCORE"); int force = scan || (mc && atoi(mc) > 0);
     double imp = -1, dirty = -1, count_ms = 0; unsigned imp_at = 0;
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     for (unsigned sec = 1;; sec++) {
         sleep(1);
         struct statfs fs; struct rusage_info_v4 ru; task_vm_info_data_t vi; mach_msg_type_number_t n = TASK_VM_INFO_COUNT; struct stat st; struct timespec t0, t1;
         if (sec % 10 == 0) guest_file_sweep();
-        if (sec % 10 == 1) {   // every 10 s, from the first second (a burst of new dirty pages between two counts is what the margin's other half is for)
+        int fs_ok = !fstatfs(g_gf_tab[0], &fs); double avail = fs_ok ? (double)fs.f_bavail * fs.f_bsize : -1, opened = guest_file_opened();
+        if (!force && guest_file_roomy(avail, opened)) { dirty = opened; count_ms = 0; counted = 0; }
+        else if (sec % 10 == 1 || !counted) {   // every 10 s, from the first second (a burst of new dirty pages between two counts is what the margin's other half is for)
+            counted = 1;
             clock_gettime(CLOCK_MONOTONIC, &t0);
             dirty = vec ? guest_file_dirty(vec, pg) : -1;
             clock_gettime(CLOCK_MONOTONIC, &t1); count_ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
         }
-        double need = dirty > 0 ? dirty : 0, held = 0;
-        int fs_ok = !fstatfs(g_gf_tab[0], &fs); double avail = fs_ok ? (double)fs.f_bavail * fs.f_bsize : -1, room = avail - need;
+        double need = dirty > 0 ? dirty : 0, held = 0, room = avail - need;
         if (fs_ok && g_gf_min_free && room < (double)g_gf_min_free) {
             if (imp < 0 || sec - imp_at >= 10) { imp = guest_file_free_important(); imp_at = sec; }
             if (room < g_gf_min_free / 2.0 || imp - need < (double)g_gf_min_free) {
@@ -191,9 +203,12 @@ static void *guest_file_thread(void *arg) {
         for (int i = 0; i < g_gf_n; i++) if (!fstat(g_gf_tab[i], &st)) held += st.st_blocks * 512.0;
         int ru_ok = !proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&ru);
         if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) != KERN_SUCCESS) memset(&vi, 0, sizeof vi);
-        LOG("%s[mem] guest file: %.2f GB allocated on disk, %.2f GB dirty in memory (%.0f ms to count, every 10 s), %.2f GB given back as holes; process read %.2f GB, %llu page-ins, logical writes %.2f GB; "
+        char note[96];
+        if (counted) snprintf(note, sizeof note, "%.2f GB dirty in memory (%.0f ms to count, every 10 s)", dirty / G, count_ms);
+        else snprintf(note, sizeof note, "at most %.2f GB dirty in memory (not counted: the disk has room)", dirty / G);
+        LOG("%s[mem] guest file: %.2f GB allocated on disk, %s, %.2f GB given back as holes; process read %.2f GB, %llu page-ins, logical writes %.2f GB; "
             "footprint %.2f GB (internal %.2f, compressed %.2f, peak so far %.2f), file pages mapped (external) %.2f GB; %.1f GB free on its disk (%.1f with what the system can purge)",
-            g_gf_min_free && fs_ok && (imp > avail ? imp : avail) - need < g_gf_min_free + G ? "[RED] " : "", held / G, dirty / G, count_ms, atomic_load(&g_gf_punched) / G,
+            g_gf_min_free && fs_ok && (imp > avail ? imp : avail) - need < g_gf_min_free + G ? "[RED] " : "", held / G, note, atomic_load(&g_gf_punched) / G,
             ru_ok ? ru.ri_diskio_bytesread / G : -1, ru_ok ? (unsigned long long)ru.ri_pageins : 0ull,
             ru_ok ? ru.ri_logical_writes / G : -1, vi.phys_footprint / G, vi.internal / G, vi.compressed / G, ru_ok ? ru.ri_lifetime_max_phys_footprint / G : -1, vi.external / G, avail / G, imp / G);
     }
