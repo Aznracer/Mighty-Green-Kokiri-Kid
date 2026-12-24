@@ -523,6 +523,11 @@ void dm_fps_state_apply(void) {
     { const char *im = getenv("DM_OOT_INF_MAGIC"); uint32_t on = im && !strcmp(im, "1");
       if (im && *im && strcmp(im, "0") && strcmp(im, "1")) LOG("[RED] DM_OOT_INF_MAGIC=%s: must be 0 or 1; off", im); else if (on) LOG("DM_OOT_INF_MAGIC: magic meter always full");
       memcpy(dm_fps_state + 0x2a4, &on, 4); }
+    // Ocarina of Time's texture heap compaction (patches.py tex_compact): state +0x2a8 u32 the frames passed over between two rounds (DM_OOT_TEX_COMPACT; 0 = the game's: every frame)
+    { const char *tc = getenv("DM_OOT_TEX_COMPACT"); uint32_t n = 0;
+      if (tc && *tc) { char *end; long v = strtol(tc, &end, 10); if (end == tc || *end || v < 0 || v > 36000) LOG("[RED] DM_OOT_TEX_COMPACT=%s: 0 to 36000 frames; the game's own", tc); else n = (uint32_t)v; }
+      if (n) LOG("DM_OOT_TEX_COMPACT: the game's texture heap is compacted at most once in %u frames", n + 1);
+      memcpy(dm_fps_state + 0x2a8, &n, 4); }
     // Screen shape: DM_SCREEN_ASPECT, the screen's width / height between 1.3 and 1.77, makes the builds with screen-shape stubs
     // (Breath of the Wild 1.9.0's patches.py) render that shape: the output keeps its width (1920) and takes the height that gives the ratio, a multiple of 48 so the
     // 2/3-size layout space (1280 wide) stays whole: 1.43 → 1920x1344 and 1280x896. State +0x48 u32 output height, +0x4c u32 layout height, +0x50 its float; 0 = 16:9

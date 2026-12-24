@@ -83,7 +83,7 @@ typedef struct thr {
     uint64_t nspin, nspin_seen, spin_site; const char *spin_mod;   // Spin wait passes (dm_spin_wait; those that yield count in nyield too) and where the last one was
     uint64_t srun_svc, srun_t0, spin_ret;     // Current spin wait: nsvc at its passes, when it began, when the last pass returned
     uint64_t cpu_seen_us;                     // CPU time (µs) at the last power report (dm_thread_cpu)
-    uint64_t yrun_svc, yrun_t0, yrun_sig, yrun_sig2, poll_ret;   // Current run of yields: nsvc of the last yield, when the run began, and the caller's x19–x28 at the last two yields (a run lasts while no other SVC comes between two yields and those registers match one of the last two, thr_yield); when the last yield or short timed-out wait returned (poll_wait_begin)
+    uint64_t yrun_svc, yrun_t0, yrun_sigs[4], poll_ret; uint8_t yrun_nsig;   // Current run of yields: nsvc of the last yield, when the run began, and the last (up to) four distinct x19–x28 of the caller's yields, most recent first (a run lasts while no other SVC comes between two yields and those registers match one of them, thr_yield); when the last yield or short timed-out wait returned (poll_wait_begin)
     uint64_t yrun_clk;                        // dm_clock_reads at the last yield: a pass that read the clock since makes the yield a clock wait (thr_yield)
     uint64_t ys_svc, ys_t0, ys_last, ys_ret; int ys_in;   // Current yield storm (ystorm_note): nsvc of the last yield, when the run of yields began, when its last yield began and returned; past the storm start
     uint64_t nstorm, nstorm_seen, storm_ns, storm_ns_seen, nstsleep, nstsleep_seen, nmoved, nmoved_seen;   // Yield storms, the time in them, their sleeps (sleep mode) and yields that moved on, with the counts at the last power report
@@ -1074,14 +1074,32 @@ static void ystorm_sleep(thr_t *me, uint64_t ns) {
     else { struct timespec ts = {0, (long)ns}; nanosleep(&ts, 0); }   // sleep_precise takes no nanosleep this near its deadline
     me->sleeping = 0;
 }
+// Whether sig is one of the run's last distinct signatures (up to four, most recent first); it becomes the first. Two alone (before v58) missed a loop of three yield sites on
+// every yield: Ocarina of Time's job barriers (main thread and ModuleSystemWorker1..4: three sites, then SleepThread(20000)) looked like progress each time ("moved on" 99.9 % of
+// 1-6 million yields per 300 frames on the iPhone Duo), so the back-off never began. A loop that works between its yields gives a new signature each time and still never matches.
+// From upstream 7ce52bbc0 (PR #4351, Senooy). DM_YIELD_SIGS=2: two, as before
+static int g_yrun_cap = -1;
+static int yrun_match(thr_t *me, int same, uint64_t sig) {
+    if (g_yrun_cap < 0) { const char *e = getenv("DM_YIELD_SIGS"); int v = e && *e ? atoi(e) : 4; g_yrun_cap = v < 1 ? 1 : v > 4 ? 4 : v; }
+    uint64_t *a = me->yrun_sigs;
+    if (!same) { a[0] = sig; me->yrun_nsig = 1; return 0; }
+    int n = me->yrun_nsig < g_yrun_cap ? me->yrun_nsig : g_yrun_cap, i = 0;
+    while (i < n && a[i] != sig) i++;
+    int hit = i < n;
+    if (!hit) { if (n < g_yrun_cap) n++; i = n - 1; }
+    me->yrun_nsig = (uint8_t)n;
+    for (; i > 0; i--) a[i] = a[i - 1];
+    a[0] = sig;
+    return hit;
+}
 static void thr_yield(thr_t *me, const uint64_t *regs) {
     if (!me) { host_yield(); return; }
     uint64_t y0 = now_ns(), sig = 0xcbf29ce484222325ull;
     for (int i = 19; i <= 28; i++) sig = (sig ^ regs[i]) * 0x100000001b3ull;
     int same = me->yrun_svc + 1 == me->nsvc;   // no other SVC since the thread's last yield
-    int moved = same && me->yrun_sig != sig && me->yrun_sig2 != sig;   // the loop moved on since its last two yields
+    int moved = !yrun_match(me, same, sig) && same;   // the loop moved on since its last yields
     int clock = g_yield_clock && same && !moved && dm_clock_reads != me->yrun_clk;   // a wait whose pass read the clock
-    me->nyield++; if (!same || moved) me->yrun_t0 = y0; me->yrun_svc = me->nsvc; me->yrun_sig2 = me->yrun_sig; me->yrun_sig = sig; me->yrun_clk = dm_clock_reads;
+    me->nyield++; if (!same || moved) me->yrun_t0 = y0; me->yrun_svc = me->nsvc; me->yrun_clk = dm_clock_reads;
     uint64_t st = ystorm_note(me, y0);   // 0 unless DM_YIELD_STORM sleeps
     if (yr_yield(me, y0)) { if (moved) me->nmoved++; }   // on the efficiency cores past the rate: slept in place of the yield
     else if (clock) { me->nclkyield++; clock_wait(me, sig, y0, g_yield_clock == 2 && !dm_detclock_enabled()); }
@@ -1170,7 +1188,7 @@ static int64_t poll_wait_begin(int64_t ns) {
     if (ns <= 0 || ns >= 20000) return ns;
     thr_t *me = pthread_getspecific(g_keythr); if (!me) return ns;
     uint64_t now = now_ns();
-    if (me->yrun_svc + 1 != me->nsvc || now - me->poll_ret > SPIN_GAP_NS) me->yrun_t0 = now;   // a new run
+    if (me->yrun_svc + 1 != me->nsvc || now - me->poll_ret > SPIN_GAP_NS) { me->yrun_t0 = now; me->yrun_nsig = 0; }   // a new run
     me->yrun_svc = me->nsvc;
     uint64_t bo = yield_backoff_ns(now - me->yrun_t0, 0);
     if (bo <= (uint64_t)ns) return ns;
@@ -1193,7 +1211,7 @@ static void poll_wait_end(int64_t ns, int64_t r) {
 void dm_guest_sleep_ns(int64_t ns);
 static void poll_sleep(thr_t *me, int64_t ns) {
     uint64_t now = now_ns();
-    if (me->yrun_svc + 1 != me->nsvc || now - me->poll_ret > SPIN_GAP_NS) me->yrun_t0 = now;   // a new run
+    if (me->yrun_svc + 1 != me->nsvc || now - me->poll_ret > SPIN_GAP_NS) { me->yrun_t0 = now; me->yrun_nsig = 0; }   // a new run
     me->yrun_svc = me->nsvc;
     uint64_t bo = yield_backoff_ns(now - me->yrun_t0, 0);
     if (bo > (uint64_t)ns) { me->nyield++; backoff_sleep(me, bo); }
@@ -1264,7 +1282,9 @@ static void sleep_precise(uint64_t dl) {
 void dm_guest_sleep_ns(int64_t ns) {
     if (ns <= 0) return;
     thr_t *me = pthread_getspecific(g_keythr); if (me) me->sleeping = 1;
-    sleep_precise(now_ns() + (uint64_t)ns);
+    // Under 100 µs one nanosleep: sleep_precise returns at once this near its deadline (SP_NEAR_NS), so SleepThread(20000), the job barriers' sleep, slept 0 ns (upstream 7ce52bbc0)
+    if (ns < 100000) { struct timespec ts = {0, (long)ns}; nanosleep(&ts, 0); }
+    else sleep_precise(now_ns() + (uint64_t)ns);
     if (me) me->sleeping = 0;
 }
 // A host hook's bounded wait on a host condition variable (m held), a sleep to a garbage collector's pause like dm_guest_sleep_ns; the caller checks its condition and the clock

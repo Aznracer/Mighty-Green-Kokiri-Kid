@@ -43,6 +43,7 @@ def frame_step(ctx):
         heap_retry(ctx)   # a full model heap (PR #2497)
         screen_shape(ctx)   # DM_SCREEN_ASPECT: the iPhone Duo's 1.43:1 picture (v4's stubs again in v9: upstream's #3037 left the window crop and the drawn picture at 1920x1080 here)
         inf_health_magic(ctx)   # DM_OOT_INF_HEALTH / DM_OOT_INF_MAGIC (off unless set)
+        tex_compact(ctx)   # DM_OOT_TEX_COMPACT (off unless set)
 
 # Infinite health and magic (XIIYAZ's live cheats, PR #2570, built in so they need no code writes at run time, which iOS refuses). Off unless the loader writes the flags.
 # Health: Link's status update (main+0xBABFF0, pacibsp at its entry, x0 his status object) writes his hearts into the game data every frame. Before it runs the stub
@@ -76,6 +77,35 @@ def inf_health_magic(ctx):
         emit(0xa8c147f0); emit(orig); emit(B(here(), site + 4))   # ldp x16,x17,[sp],#16; the game's clamp; back
         emit(0xa8c147f0); emit(alt); emit(B(here(), site + 4))    # ldp; always the meter's size; back
         fs_put(site, [B(site, start)], 'infinite magic: the magic clamp keeps the meter full with state +0x2a4 set (DM_OOT_INF_MAGIC; 0 = the game\'s)')
+
+# The texture heap's compaction less often (DM_OOT_TEX_COMPACT, from Longshot's HOS_TEX_COMPACT_MS, PR #1478 there; only the site and the rule were taken). The texture manager's
+# per-frame step (main+0x797240, x19 the manager) asks the aglTextureDataMgr::Compaction thread for a round at every frame none is running (flag bit 1 of [x19,#0x3c0]), and every
+# texture a round moved is finalized and made again at its new address: free on the Switch, a new texture to the host. With state +0x2a8 set to n, the step sees the bit clear (no
+# ask) for n asks after each round it was let ask for; +0x2ac counts them down. The round itself is the game's. The site is the flags' load, before tbz w8,#1 (whose target is not
+# known here); the words around it are checked, and a main without them keeps the game's code instead of failing the build
+def tex_compact(ctx):
+    here, emit, site = ctx.here, ctx.emit, 0x797274
+    try: ctx.site(site, '68024f39'); ctx.site(site + 8, '68220c91')   # ldrb w8,[x19,#0x3c0]; (tbz w8,#1); add x8,x19,#0x308
+    except AssertionError as e:
+        print(f'DM_OOT_TEX_COMPACT stub left out: {e}'); return
+    start = here()
+    emit(0x394f0268)                          # ldrb w8,[x19,#0x3c0]
+    emit(0xa9bf47f0)                          # stp x16,x17,[sp,#-16]!
+    emit(ADRP(16, here(), ctx.state))
+    for w in (0x36080148,                     # tbz w8,#1,out (+10)      no ask this frame
+              0xb942aa11,                     # ldr w17,[x16,#0x2a8]     asks to skip (0 = off)
+              0x34000111,                     # cbz w17,out (+8)
+              0xb942ae11,                     # ldr w17,[x16,#0x2ac]     left to skip
+              0x34000091,                     # cbz w17,ask (+4)
+              0x51000631,                     # sub w17,w17,#1
+              0x121e7908,                     # and w8,w8,#0xfffffffd    the bit clear: no ask
+              0x14000002,                     # b store (+2)
+              0xb942aa11,                     # ask: ldr w17,[x16,#0x2a8]
+              0xb902ae11,                     # store: str w17,[x16,#0x2ac]
+              0xa8c147f0):                    # out: ldp x16,x17,[sp],#16
+        emit(w)
+    emit(B(here(), site + 4))
+    ctx.put(site, [B(site, start)], 'texture heap compaction: a round asked for only after state +0x2a8 asks were passed over (DM_OOT_TEX_COMPACT; 0 = at every frame, the game\'s)')
 
 # The game's dynamic resolution (game__gfx__DynamicResolutionParam: LoadThreshold, ReduceCounterMax, IncreaseCounterMax and a list of levels, each a ResolutionReduceScale and a
 # Priority; on v131072 levels 0..9 at 0.75..0.333 of 2048x1152, 1536x864 to 683x384). Its update (main+0x805aa0) reads the frame's GPU load (about 0.2 ms a unit) into +0x8, subtracts
