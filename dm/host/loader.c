@@ -528,6 +528,11 @@ void dm_fps_state_apply(void) {
       if (tc && *tc) { char *end; long v = strtol(tc, &end, 10); if (end == tc || *end || v < 0 || v > 36000) LOG("[RED] DM_OOT_TEX_COMPACT=%s: 0 to 36000 frames; the game's own", tc); else n = (uint32_t)v; }
       if (n) LOG("DM_OOT_TEX_COMPACT: the game's texture heap is compacted at most once in %u frames", n + 1);
       memcpy(dm_fps_state + 0x2a8, &n, 4); }
+    // Its preload of the neighbouring map (patches.py map_preload): state +0x2b0 u32 1 = none during play (DM_OOT_PRELOAD=0)
+    { const char *mp = getenv("DM_OOT_PRELOAD"); uint32_t off = mp && !strcmp(mp, "0");
+      if (mp && *mp && strcmp(mp, "0") && strcmp(mp, "1")) LOG("[RED] DM_OOT_PRELOAD=%s: must be 0 or 1; the game's own", mp);
+      if (off) LOG("DM_OOT_PRELOAD=0: no neighbouring map preloaded during play, an area loads when it is entered");
+      memcpy(dm_fps_state + 0x2b0, &off, 4); }
     // Screen shape: DM_SCREEN_ASPECT, the screen's width / height between 1.3 and 1.77, makes the builds with screen-shape stubs
     // (Breath of the Wild 1.9.0's patches.py) render that shape: the output keeps its width (1920) and takes the height that gives the ratio, a multiple of 48 so the
     // 2/3-size layout space (1280 wide) stays whole: 1.43 → 1920x1344 and 1280x896. State +0x48 u32 output height, +0x4c u32 layout height, +0x50 its float; 0 = 16:9

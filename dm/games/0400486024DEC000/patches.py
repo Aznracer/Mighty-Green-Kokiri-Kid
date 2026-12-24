@@ -44,6 +44,7 @@ def frame_step(ctx):
         screen_shape(ctx)   # DM_SCREEN_ASPECT: the iPhone Duo's 1.43:1 picture (v4's stubs again in v9: upstream's #3037 left the window crop and the drawn picture at 1920x1080 here)
         inf_health_magic(ctx)   # DM_OOT_INF_HEALTH / DM_OOT_INF_MAGIC (off unless set)
         tex_compact(ctx)   # DM_OOT_TEX_COMPACT (off unless set)
+        map_preload(ctx)   # DM_OOT_PRELOAD (the game's unless 0)
 
 # Infinite health and magic (XIIYAZ's live cheats, PR #2570, built in so they need no code writes at run time, which iOS refuses). Off unless the loader writes the flags.
 # Health: Link's status update (main+0xBABFF0, pacibsp at its entry, x0 his status object) writes his hearts into the game data every frame. Before it runs the stub
@@ -79,12 +80,13 @@ def inf_health_magic(ctx):
         fs_put(site, [B(site, start)], 'infinite magic: the magic clamp keeps the meter full with state +0x2a4 set (DM_OOT_INF_MAGIC; 0 = the game\'s)')
 
 # The texture heap's compaction less often (DM_OOT_TEX_COMPACT, from Longshot's HOS_TEX_COMPACT_MS, PR #1478 there; only the site and the rule were taken). The texture manager's
-# per-frame step (main+0x797240, x19 the manager) asks the aglTextureDataMgr::Compaction thread for a round at every frame none is running (flag bit 1 of [x19,#0x3c0]), and every
+# per-frame step (main+0x777240, x19 the manager) asks the aglTextureDataMgr::Compaction thread for a round at every frame none is running (flag bit 1 of [x19,#0x3c0]), and every
 # texture a round moved is finalized and made again at its new address: free on the Switch, a new texture to the host. With state +0x2a8 set to n, the step sees the bit clear (no
 # ask) for n asks after each round it was let ask for; +0x2ac counts them down. The round itself is the game's. The site is the flags' load, before tbz w8,#1 (whose target is not
-# known here); the words around it are checked, and a main without them keeps the game's code instead of failing the build
+# known here); the words around it are checked, and a main without them keeps the game's code instead of failing the build. Longshot's f_80XXXXXX is main+(XXXXXX - 0x20000): v58
+# and v59 looked at main+0x797274 and left the stub out
 def tex_compact(ctx):
-    here, emit, site = ctx.here, ctx.emit, 0x797274
+    here, emit, site = ctx.here, ctx.emit, 0x777274
     try: ctx.site(site, '68024f39'); ctx.site(site + 8, '68220c91')   # ldrb w8,[x19,#0x3c0]; (tbz w8,#1); add x8,x19,#0x308
     except AssertionError as e:
         print(f'DM_OOT_TEX_COMPACT stub left out: {e}'); return
@@ -106,6 +108,36 @@ def tex_compact(ctx):
         emit(w)
     emit(B(here(), site + 4))
     ctx.put(site, [B(site, start)], 'texture heap compaction: a round asked for only after state +0x2a8 asks were passed over (DM_OOT_TEX_COMPACT; 0 = at every frame, the game\'s)')
+
+# No neighbouring map preloaded during play (DM_OOT_PRELOAD=0, from Longshot's HOS_OCB_PRELOAD, PR #2900 there; the site and the rule were taken). OptimizeChangeBancMgr's per-frame
+# update (main+0x3299880, x19 the manager) picks the neighbouring map Link heads for (w21, negative: none), and its thread reads, unpacks and sets it up while he walks. In eight runs
+# on the iPhone Duo frames dropped 2 to 4 times as often in the windows where that thread was among the three busiest. With state +0x2b0 set, the update goes on with no unit, as with
+# none in range: it asks for no map and lets go of the one asked for before, and an area loads when it is entered. A direct request (bit 0 of [x19,#0x28]) keeps the game's choice.
+# The site is the test of the choice, tbnz w21,#31,<none>: its target is read from the word itself, tried over the instruction's range, as the ctx only compares
+def map_preload(ctx):
+    here, emit, site = ctx.here, ctx.emit, 0x3299dc8
+    def holds(off, w):
+        try: ctx.site(off, w.to_bytes(4, 'little').hex())
+        except AssertionError: return False
+        return True
+    near = all(holds(site + 4 * i, w) for i, w in ((1, 0x52802508), (2, 0x710042bf), (3, 0xaa1303e0)))   # mov w8,#0x128; cmp w21,#0x10; mov x0,x19
+    imm = next((i for i in range(1 << 14) if holds(site, 0x37f80015 | i << 5)), None) if near else None
+    if imm is None:
+        print(f'DM_OOT_PRELOAD stub left out: the update of the map preload is not at {site:#x}'); return
+    none = site + 4 * (imm - (1 << 14) if imm >> 13 else imm)
+    start = here()
+    emit(0xa9bf47f0)                          # stp x16,x17,[sp,#-16]!
+    emit(ADRP(16, here(), ctx.state))
+    for w in (0xb942b211,                     # ldr w17,[x16,#0x2b0]     1 = no preload
+              0x3940a270,                     # ldrb w16,[x19,#0x28]     bit 0: a direct request
+              0x0a300231,                     # bic w17,w17,w16
+              0x34000051,                     # cbz w17,+2
+              0x12800015,                     # mov w21,#-1
+              0xa8c147f0,                     # ldp x16,x17,[sp],#16
+              0x36f80055):                    # tbz w21,#31,+2
+        emit(w)
+    emit(B(here(), none)); emit(B(here(), site + 4))
+    ctx.put(site, [B(site, start)], 'map preload: no neighbouring map with state +0x2b0 set (DM_OOT_PRELOAD=0; unset = the game\'s)')
 
 # The game's dynamic resolution (game__gfx__DynamicResolutionParam: LoadThreshold, ReduceCounterMax, IncreaseCounterMax and a list of levels, each a ResolutionReduceScale and a
 # Priority; on v131072 levels 0..9 at 0.75..0.333 of 2048x1152, 1536x864 to 683x384). Its update (main+0x805aa0) reads the frame's GPU load (about 0.2 ms a unit) into +0x8, subtracts
