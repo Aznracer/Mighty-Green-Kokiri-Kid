@@ -1218,6 +1218,63 @@ static void poll_sleep(thr_t *me, int64_t ns) {
     else dm_guest_sleep_ns(ns);
     me->poll_ret = now_ns();
 }
+// Ocarina of Time's job barriers (oot_barrier.h). DM_OOT_BARRIER unset: off; 0: only counted and timed; <n> (1 to 200): a waiting thread watches its masks for up to n µs before the game's
+// sleep. The counts are for the power line, since the last one
+#include "oot_barrier.h"
+static pthread_once_t g_oob_once = PTHREAD_ONCE_INIT;
+static int g_oob_us = -1; static uint64_t g_oob_base; static unsigned g_oob_ok;   // -1: off; main's base; a bit per site whose code is as known
+static _Atomic uint64_t g_oob_n[OOT_BSITES], g_oob_now, g_oob_hit, g_oob_hit_ns, g_oob_slept, g_oob_slept_ns, g_oob_after, g_oob_odd, g_oob_unread;
+static void oot_barrier_init(void) {
+    const char *e = getenv("DM_OOT_BARRIER"); if (!e || !*e) return;
+    char *end; long v = strtol(e, &end, 10);
+    if (end == e || *end || v < 0 || v > 200) { LOG("[RED] DM_OOT_BARRIER=%s: 0 (count only) to 200 µs; off", e); return; }
+    module_t *m = NULL; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) m = &g_mod[i];
+    if (!m || strncasecmp(m->build_id, "e0f3ccfaf50065ae", 16)) { LOG("DM_OOT_BARRIER: not the build it knows (Ocarina of Time v131072); off"); return; }
+    for (int i = 0; i < OOT_BSITES; i++) {
+        int bad = oot_bsite_bad(&g_oot_bsites[i], m->base);
+        if (bad < 0) g_oob_ok |= 1u << i; else LOG("[RED] DM_OOT_BARRIER: other code at main+%#x (check %d of '%s'): the game's sleep there", g_oot_bsites[i].chk[bad].off, bad, g_oot_bsites[i].name);
+    }
+    if (!g_oob_ok) return;
+    g_oob_base = (uint64_t)(uintptr_t)m->base; g_oob_us = (int)v;
+    LOG("DM_OOT_BARRIER=%ld: the job barriers' sleeps %s (sites found %#x of %#x)", v, v ? "wait for their work first, up to that many µs" : "are counted and timed only", g_oob_ok, (1u << OOT_BSITES) - 1);
+}
+static int oot_barrier_on(void) { pthread_once(&g_oob_once, oot_barrier_init); return g_oob_us >= 0; }
+#define OOB_ADD(v, x) atomic_fetch_add_explicit(&(v), (x), memory_order_relaxed)
+// 1: the sleep is dealt with. 0: not one of the barriers' (or not as known): the caller's sleep
+static int oot_barrier_sleep(thr_t *me, const uint64_t *regs, int64_t ns) {
+    const uint64_t *gsp = (const uint64_t *)(uintptr_t)regs[99];
+    int i = gsp ? oot_bsite_find(gsp, g_oob_base, g_oob_ok) : -1;
+    if (i < 0) return 0;
+    const oot_bsite *s = &g_oot_bsites[i]; uint64_t p = regs[s->p]; uint32_t now[2] = {0}, seen[2] = {0}; uint8_t blk[0x30]; vm_size_t got = 0;   // the words lie in P+0x1f4..0x220
+    OOB_ADD(g_oob_n[i], 1);
+    if ((p & 7) || p < 0x100000000ull || vm_read_overwrite(mach_task_self(), (vm_address_t)(p + 0x1f4), sizeof blk, (vm_address_t)blk, &got) || got != sizeof blk) { OOB_ADD(g_oob_unread, 1); return 0; }
+    for (int k = 0; k < 2; k++) if (s->w[k]) memcpy(&now[k], blk + s->w[k] - 0x1f4, 4);
+    int st = oot_barrier_start(s, regs, now, seen);
+    if (st == OOT_B_ODD) { OOB_ADD(g_oob_odd, 1); return 0; }
+    const uint32_t *a = (const uint32_t *)(uintptr_t)(p + s->w[0]), *b = s->w[1] ? (const uint32_t *)(uintptr_t)(p + s->w[1]) : NULL;
+    uint64_t t0 = now_ns();
+    if (g_oob_us && (st == OOT_B_MOVED || oot_barrier_watch(a, seen[0], b, seen[1], t0 + (uint64_t)g_oob_us * 1000, now_ns))) {
+        uint64_t t1 = now_ns();
+        if (st == OOT_B_MOVED) OOB_ADD(g_oob_now, 1); else { OOB_ADD(g_oob_hit, 1); OOB_ADD(g_oob_hit_ns, t1 - t0); }
+        me->yrun_svc = me->nsvc; me->yrun_t0 = t1; me->yrun_nsig = 0; me->poll_ret = t1;   // progress: the back-off starts anew
+        return 1;
+    }
+    if (st == OOT_B_MOVED) OOB_ADD(g_oob_now, 1);
+    t0 = now_ns(); poll_sleep(me, ns);
+    OOB_ADD(g_oob_slept, 1); OOB_ADD(g_oob_slept_ns, now_ns() - t0);
+    if (__atomic_load_n(a, __ATOMIC_ACQUIRE) != seen[0] || (b && __atomic_load_n(b, __ATOMIC_ACQUIRE) != seen[1])) OOB_ADD(g_oob_after, 1);   // the work was done while it slept
+    return 1;
+}
+static size_t oot_barrier_stats(char *out, size_t n) {
+    if (g_oob_us < 0 || n < 2) return 0;
+#define OOB_TAKE(v) (unsigned long long)atomic_exchange_explicit(&(v), 0, memory_order_relaxed)
+    unsigned long long c[OOT_BSITES], sum = 0, now = OOB_TAKE(g_oob_now), hit = OOB_TAKE(g_oob_hit), hns = OOB_TAKE(g_oob_hit_ns), sl = OOB_TAKE(g_oob_slept), sns = OOB_TAKE(g_oob_slept_ns),
+                       af = OOB_TAKE(g_oob_after), odd = OOB_TAKE(g_oob_odd), un = OOB_TAKE(g_oob_unread);
+    for (int i = 0; i < OOT_BSITES; i++) sum += c[i] = OOB_TAKE(g_oob_n[i]);
+    int k = snprintf(out, n, "; job barriers: %llu waits (%llu/%llu/%llu/%llu/%llu), %llu moved already, %llu woken by the work after %llu us, %llu slept %llu us (work done meanwhile in %llu), odd %llu, unreadable %llu",
+                     sum, c[0], c[1], c[2], c[3], c[4], now, hit, hit ? hns / hit / 1000 : 0, sl, sl ? sns / sl / 1000 : 0, af, odd, un);
+    return k < 0 ? 0 : (size_t)k;
+}
 // The threads that yielded or passed through spin waits most since the last call (the power line every 300 frames, hle_nvn.c): "handle name N (back-off sleeps M)", at most two,
 // N the yields (spin wait passes that yielded among them), with the clock waits' yields among them ("; clock waits C"), the spin wait passes and the last one's site ("; spin passes K, last at main+0x…")
 void dm_yield_top(char *out, size_t n) {
@@ -1245,7 +1302,8 @@ void dm_yield_top(char *out, size_t n) {
         if (o < n) o += snprintf(out + o, n - o, ")");
     }
     g_unlock();
-    if (!o && n) snprintf(out, n, "none");
+    if (!o && n) o = (size_t)snprintf(out, n, "none");
+    if (o < n) oot_barrier_stats(out + o, n - o);
 }
 // CPU time of the guest threads since the last call, by Switch priority band (<= 44: the main thread's level and above; 45-59; >= 60) and the three busiest threads with their priority.
 // For the power line (hle_nvn.c power_line): it shows which threads a priority-to-QoS mapping would move and how much CPU they use. secs = the window length
@@ -1347,7 +1405,8 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         // A sleep, and YieldToAnyThread (-2), which takes the thread off its core so that lower-priority threads run there, end its part in a handoff;
         // the other yields (0, -1) pass the core only to threads of its own priority or higher
         if ((ns > 0 || ns == -2) && me && me->nhand) { g_lock(); hand_leave(me); g_unlock(); }
-        if (me && ns >= 20000 && (uint64_t)ns < yield_backoff_cap()) poll_sleep(me, ns);   // a short sleep: a poll
+        if (me && ns >= 20000 && ns < 50000 && oot_barrier_on() && oot_barrier_sleep(me, regs, ns)) {}   // Ocarina of Time's job barriers (DM_OOT_BARRIER)
+        else if (me && ns >= 20000 && (uint64_t)ns < yield_backoff_cap()) poll_sleep(me, ns);   // a short sleep: a poll
         else if (ns >= 20000) dm_guest_sleep_ns(ns);
         // Yield (0 / -1 / -2), and sleeps shorter than 20 µs, which sleep_precise would return from at once: Super Mario Galaxy's Hagi polls with SleepThread(100 ns) (main+0x517c),
         // which kept a core at 100% (1.4 billion calls in 200 s); as yields they get the back-off below.
